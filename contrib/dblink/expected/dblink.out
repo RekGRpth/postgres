@@ -181,6 +181,17 @@ SELECT *
 FROM dblink('SELECT * FROM foo') AS t(a int, b text, c text[])
 WHERE t.a > 7;
 ERROR:  connection not available
+-- COPY to/from the client is not supported.
+SELECT *
+FROM dblink(connection_parameters(), 'COPY foo TO STDOUT')
+	AS t(a int, b text, c text[]);
+ERROR:  could not obtain message string for remote error
+CONTEXT:  while executing query on unnamed dblink connection
+SELECT *
+FROM dblink(connection_parameters(), 'COPY foo FROM STDIN')
+	AS t(a int, b text, c text[]);
+ERROR:  could not obtain message string for remote error
+CONTEXT:  while executing query on unnamed dblink connection
 -- Some options are prohibited outright
 SELECT *
 FROM dblink(connection_parameters() || ' sslkeylogfile=./noexist/log', 'SELECT * FROM foo')
@@ -403,6 +414,24 @@ NOTICE:  relation "foobar" does not exist
 CONTEXT:  while executing query on unnamed dblink connection
  a | b | c 
 ---+---+---
+(0 rows)
+
+-- Return no rows after a remote error, even if some rows were received.
+SELECT *
+FROM dblink('SELECT 42; SELECT 1 / 0', false) AS t(a int);
+NOTICE:  division by zero
+CONTEXT:  while executing query on unnamed dblink connection
+ a 
+---
+(0 rows)
+
+SELECT *
+FROM dblink('SELECT 1 / (1 - i) FROM generate_series(0, 1) AS g(i)', false)
+	AS t(a int);
+NOTICE:  division by zero
+CONTEXT:  while executing query on unnamed dblink connection
+ a 
+---
 (0 rows)
 
 -- change some data
