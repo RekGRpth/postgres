@@ -1673,6 +1673,28 @@ SELECT row_to_json(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 
  {"i":1}
 (1 row)
 
+-- whole-row reference to a join using alias below an outer join
+SELECT t1.i, t1.t FROM J1_TBL t1
+  LEFT JOIN (J1_TBL JOIN J2_TBL USING (i) AS x) ON t1.i = x.i
+  WHERE x IS NULL ORDER BY 1, 2;
+ i |   t   
+---+-------
+ 4 | four
+ 6 | six
+ 7 | seven
+ 8 | eight
+   | null
+   | zero
+(6 rows)
+
+SELECT count(*) FROM J1_TBL t1
+  LEFT JOIN (J1_TBL JOIN J2_TBL USING (i) AS x) ON true
+  LEFT JOIN J2_TBL t2 ON x IS NULL;
+ count 
+-------
+    77
+(1 row)
+
 --
 -- NATURAL JOIN
 -- Inner equi-join on all columns with the same name
@@ -9151,7 +9173,7 @@ select p.* from
         QUERY PLAN        
 --------------------------
  Result
-   Replaces: Join on p, x
+   Replaces: Scan on x
    One-Time Filter: false
 (3 rows)
 
@@ -10089,6 +10111,15 @@ SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND 1 = j1.a AND j2.a = 1;
 ---+---+---+---+---+---
 (0 rows)
 
+-- Remove SJ without any join clause, defining uniqueness by a constant
+EXPLAIN (COSTS OFF)
+SELECT * FROM sj j1, sj j2 WHERE j1.a = 2 AND j2.a = 2;
+    QUERY PLAN     
+-------------------
+ Seq Scan on sj j2
+   Filter: (a = 2)
+(2 rows)
+
 -- SJE Corner case: a 'a.x=a.x' clause, have replaced with 'a.x IS NOT NULL'
 -- after SJ elimination it shouldn't be a mergejoinable clause.
 EXPLAIN (COSTS OFF)
@@ -10197,19 +10228,16 @@ SELECT * FROM sj j1, sj j2
    Filter: ((b IS NOT NULL) AND (a = 2) AND (c = 3))
 (2 rows)
 
--- Don't remove SJ
+-- Remove SJ by the unique index on c, though the restrictions on a differ
 EXPLAIN (COSTS OFF)
 	SELECT * FROM sj j1, sj j2
 	WHERE j1.b = j2.b AND 2 = j1.a AND j1.c = 3 AND j2.a = 1 AND 3 = j2.c;
-              QUERY PLAN               
----------------------------------------
- Nested Loop
-   Join Filter: (j1.b = j2.b)
-   ->  Seq Scan on sj j1
-         Filter: ((2 = a) AND (c = 3))
-   ->  Seq Scan on sj j2
-         Filter: ((c = 3) AND (a = 1))
-(6 rows)
+        QUERY PLAN        
+--------------------------
+ Result
+   Replaces: Scan on j2
+   One-Time Filter: false
+(3 rows)
 
 CREATE UNIQUE INDEX sj_temp_idx ON sj(a,b);
 -- Don't remove SJ

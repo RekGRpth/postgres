@@ -137,6 +137,13 @@ SELECT * FROM J1_TBL a1 JOIN J2_TBL a2 USING (i) AS a1;  -- error
 SELECT x.* FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';
 SELECT ROW(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';
 SELECT row_to_json(x.*) FROM J1_TBL JOIN J2_TBL USING (i) AS x WHERE J1_TBL.t = 'one';
+-- whole-row reference to a join using alias below an outer join
+SELECT t1.i, t1.t FROM J1_TBL t1
+  LEFT JOIN (J1_TBL JOIN J2_TBL USING (i) AS x) ON t1.i = x.i
+  WHERE x IS NULL ORDER BY 1, 2;
+SELECT count(*) FROM J1_TBL t1
+  LEFT JOIN (J1_TBL JOIN J2_TBL USING (i) AS x) ON true
+  LEFT JOIN J2_TBL t2 ON x IS NULL;
 
 --
 -- NATURAL JOIN
@@ -3875,6 +3882,10 @@ SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND 1 = j1.a AND j2.a = 1;
 -- Return no rows
 SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND 1 = j1.a AND j2.a = 1;
 
+-- Remove SJ without any join clause, defining uniqueness by a constant
+EXPLAIN (COSTS OFF)
+SELECT * FROM sj j1, sj j2 WHERE j1.a = 2 AND j2.a = 2;
+
 -- SJE Corner case: a 'a.x=a.x' clause, have replaced with 'a.x IS NOT NULL'
 -- after SJ elimination it shouldn't be a mergejoinable clause.
 EXPLAIN (COSTS OFF)
@@ -3929,7 +3940,7 @@ EXPLAIN (COSTS OFF)
 SELECT * FROM sj j1, sj j2
 	WHERE j1.b = j2.b AND j1.a = 2 AND j1.c = 3 AND j2.a = 2 AND 3 = j2.c;
 
--- Don't remove SJ
+-- Remove SJ by the unique index on c, though the restrictions on a differ
 EXPLAIN (COSTS OFF)
 	SELECT * FROM sj j1, sj j2
 	WHERE j1.b = j2.b AND 2 = j1.a AND j1.c = 3 AND j2.a = 1 AND 3 = j2.c;
