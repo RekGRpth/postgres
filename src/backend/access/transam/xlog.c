@@ -698,9 +698,9 @@ static TimeLineID openLogTLI = 0;
 /*
  * Local copies of equivalent fields in the control file.  When running
  * crash recovery, LocalMinRecoveryPoint is set to InvalidXLogRecPtr as we
- * expect to replay all the WAL available, and updateMinRecoveryPoint is
- * switched to false to prevent any updates while replaying records.
- * Those values are kept consistent as long as crash recovery runs.
+ * expect to replay all the WAL available, and the startup process switches
+ * updateMinRecoveryPoint to false to prevent any updates while replaying
+ * records.  Those values are kept consistent as long as crash recovery runs.
  */
 static XLogRecPtr LocalMinRecoveryPoint;
 static bool updateMinRecoveryPoint = true;
@@ -2803,10 +2803,27 @@ UpdateMinRecoveryPoint(XLogRecPtr lsn, bool force)
 	 * available is replayed in this case.  This also saves from extra locks
 	 * taken on the control file from the startup process.
 	 */
-	if (!XLogRecPtrIsValid(LocalMinRecoveryPoint) && InRecovery)
+	if (!XLogRecPtrIsValid(LocalMinRecoveryPoint))
 	{
-		updateMinRecoveryPoint = false;
-		return;
+		if (InRecovery)
+		{
+			updateMinRecoveryPoint = false;
+			return;
+		}
+
+		/*
+		 * Other processes, like the checkpointer and the bgwriter, can get
+		 * here while the startup process is still doing crash recovery. Don't
+		 * clear updateMinRecoveryPoint for them: if archive recovery was
+		 * requested, the startup process sets minRecoveryPoint when crash
+		 * recovery ends.
+		 */
+		LWLockAcquire(ControlFileLock, LW_SHARED);
+		LocalMinRecoveryPoint = ControlFile->minRecoveryPoint;
+		LWLockRelease(ControlFileLock);
+
+		if (!XLogRecPtrIsValid(LocalMinRecoveryPoint))
+			return;
 	}
 
 	LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
@@ -2814,9 +2831,8 @@ UpdateMinRecoveryPoint(XLogRecPtr lsn, bool force)
 	/* update local copy */
 	LocalMinRecoveryPoint = ControlFile->minRecoveryPoint;
 
-	if (!XLogRecPtrIsValid(LocalMinRecoveryPoint))
-		updateMinRecoveryPoint = false;
-	else if (force || LocalMinRecoveryPoint < lsn)
+	if (XLogRecPtrIsValid(LocalMinRecoveryPoint) &&
+		(force || LocalMinRecoveryPoint < lsn))
 	{
 		XLogRecPtr	newMinRecoveryPoint;
 		TimeLineID	newMinRecoveryPointTLI;
@@ -3265,15 +3281,12 @@ XLogNeedsFlush(XLogRecPtr record)
 		LWLockRelease(ControlFileLock);
 
 		/*
-		 * Check minRecoveryPoint for any other process than the startup
-		 * process doing crash recovery, which should not update the control
-		 * file value if crash recovery is still running.
+		 * If the startup process is still doing crash recovery, leave.
+		 * minRecoveryPoint will be updated when switching to archive
+		 * recovery.  Re-check also if minRecoveryPoint needs to be updated.
 		 */
-		if (!XLogRecPtrIsValid(LocalMinRecoveryPoint))
-			updateMinRecoveryPoint = false;
-
-		/* check again */
-		if (record <= LocalMinRecoveryPoint || !updateMinRecoveryPoint)
+		if (!XLogRecPtrIsValid(LocalMinRecoveryPoint) ||
+			record <= LocalMinRecoveryPoint)
 			return false;
 		else
 			return true;
@@ -6789,10 +6802,15 @@ StartupXLOG(void)
 	XLogCtl->lastSegSwitchTime = (pg_time_t) time(NULL);
 	XLogCtl->lastSegSwitchLSN = EndOfLog;
 
-	/* also initialize latestCompletedXid, to nextXid - 1 */
+	/*
+	 * Also initialize latestCompletedXid to nextXid - 1.  This can change
+	 * snapshot xmax, so invalidate any snapshots cached by hot standby
+	 * backends.
+	 */
 	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
 	TransamVariables->latestCompletedXid = TransamVariables->nextXid;
 	FullTransactionIdRetreat(&TransamVariables->latestCompletedXid);
+	TransamVariables->xactCompletionCount++;
 	LWLockRelease(ProcArrayLock);
 
 	/*
@@ -6926,12 +6944,22 @@ StartupXLOG(void)
 	LWLockAcquire(ControlFileLock, LW_EXCLUSIVE);
 	ControlFile->state = DB_IN_PRODUCTION;
 
+	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
 	SpinLockAcquire(&XLogCtl->info_lck);
 	ControlFile->data_checksum_version = XLogCtl->data_checksum_version;
 	ControlFile->data_checksum_lsn = XLogCtl->data_checksum_lsn;
 	ControlFile->data_checksum_is_local = XLogCtl->data_checksum_is_local;
 	XLogCtl->SharedRecoveryState = RECOVERY_STATE_DONE;
 	SpinLockRelease(&XLogCtl->info_lck);
+
+	/*
+	 * With SharedRecoveryState set to RECOVERY_STATE_DONE, new snapshots use
+	 * ProcArray instead of KnownAssignedXids and can have a later xmin.
+	 * Invalidate cached snapshots so a backend cannot take such a snapshot
+	 * and then reuse a recovery snapshot with an older xmin.
+	 */
+	TransamVariables->xactCompletionCount++;
+	LWLockRelease(ProcArrayLock);
 
 	UpdateControlFile();
 	LWLockRelease(ControlFileLock);

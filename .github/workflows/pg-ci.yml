@@ -208,9 +208,9 @@ jobs:
       # used centrally. We don't just want to use ubuntu-latest, as it's not
       # implausible there will be breakage when that switches to the next
       # ubuntu version.
-      runs_on_linux: ${{ vars.PG_CI_RUNS_ON_LINUX || 'ubuntu-24.04' }}
-      runs_on_windows: ${{ vars.PG_CI_RUNS_ON_WINDOWS || 'windows-2022' }}
-      runs_on_macos: ${{ vars.PG_CI_RUNS_ON_MACOS || 'macos-15' }}
+      runs_on_linux: ${{ vars.PG_CI_RUNS_ON_LINUX || 'ubuntu-26.04' }}
+      runs_on_windows: ${{ vars.PG_CI_RUNS_ON_WINDOWS || 'windows-2025' }}
+      runs_on_macos: ${{ vars.PG_CI_RUNS_ON_MACOS || 'macos-26' }}
 
       # Exports:
       #
@@ -560,6 +560,8 @@ jobs:
   # - tests with LANG=C to give ICU some buildfarm-uncovered coverage. Also,
   #   newer Python insists on changing LC_CTYPE away from C, prevent that with
   #   PYTHONCOERCECLOCALE.
+  # - Specifies configuration options that test reading/writing/copying of node trees
+  # - Specifies debug_parallel_query=regress, to catch related issues during CI
   linux-meson-32:
     name: Linux - Meson (32-bit)
     needs: [setup, sanity-check]
@@ -575,7 +577,15 @@ jobs:
       - name: Update Environment
         env:
           SANITIZER_FLAGS: -fsanitize=alignment,undefined
-          PG_TEST_SERVER_POSTGRES_OPTS: io_method=io_uring
+          # Several buildfarm animals enable these options. Without testing them
+          # during CI, it would be easy to cause breakage on the buildfarm with CI
+          # passing.
+          PG_TEST_SERVER_POSTGRES_OPTS: >-
+            io_method=io_uring
+            debug_copy_parse_plan_trees=on
+            debug_write_read_parse_plan_trees=on
+            debug_raw_expression_coverage_test=on
+            debug_parallel_query=regress
           CC: ccache gcc -m32
           CXX: ccache g++ -m32
         run: *linux_update_config_cmd
@@ -707,8 +717,6 @@ jobs:
   #
   # SPECIAL:
   # - Enables --clone for pg_upgrade and pg_combinebackup
-  # - Specifies configuration options that test reading/writing/copying of node trees
-  # - Specifies debug_parallel_query=regress, to catch related issues during CI
   macos:
     name: macOS - Meson
     needs: [setup, sanity-check]
@@ -745,19 +753,10 @@ jobs:
 
       CC: ccache cc
       CXX: ccache c++
-      CFLAGS: -Og -ggdb
-      CXXFLAGS: -Og -ggdb
+      CFLAGS: -O2 -ggdb
+      CXXFLAGS: -O2 -ggdb
       PG_TEST_PG_UPGRADE_MODE: --clone
       PG_TEST_PG_COMBINEBACKUP_MODE: --clone
-
-      # Several buildfarm animals enable these options. Without testing them
-      # during CI, it would be easy to cause breakage on the buildfarm with CI
-      # passing.
-      PG_TEST_SERVER_POSTGRES_OPTS: >-
-        debug_copy_parse_plan_trees=on
-        debug_write_read_parse_plan_trees=on
-        debug_raw_expression_coverage_test=on
-        debug_parallel_query=regress
 
     steps:
       - *nix_sysinfo_step
@@ -965,7 +964,9 @@ jobs:
       # 'io'` (the 3.12 `io.py` calling into 3.9's `_io`).
       #
       # Drop Mercurial's directory from PATH so the hostedtoolcache
-      # python3.dll wins the DLL search.
+      # python3.dll wins the DLL search. The windows-2025 image doesn't
+      # include Mercurial, but older images can still be selected via
+      # PG_CI_RUNS_ON_WINDOWS.
       - name: Remove Mercurial from PATH
         shell: pwsh
         run: |
@@ -993,8 +994,7 @@ jobs:
       - name: Install dependencies
         shell: pwsh
         run: |
-          # meson is not preinstalled, at least on windows-2022. Install via
-          # pip
+          # meson is not preinstalled on the runner images. Install via pip
           echo ::group::pip
           python -m pip install --upgrade meson
           if (!$?) { throw 'cmdfail' }
@@ -1036,9 +1036,18 @@ jobs:
         shell: pwsh
         run: src/tools/ci/gha_setup_windows_debugger.ps1
 
+      # The Visual Studio version and edition depend on the runner image.
+      - name: Locate Visual Studio
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vcvarsall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Auxiliary\Build\vcvarsall.bat'
+          if (!$? -or !$vcvarsall) { throw 'Could not locate vcvarsall.bat' }
+          Add-Content $env:GITHUB_ENV "VCVARSALL=$vcvarsall"
+
       - name: Configure
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          call "%VCVARSALL%" x64
           meson setup ^
             --backend ninja ^
             ${{env.MESON_COMMON_PG_CONFIG_ARGS}} ^
@@ -1050,7 +1059,7 @@ jobs:
 
       - name: Build
         run: |
-          call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+          call "%VCVARSALL%" x64
           ninja -C build ${{env.MBUILD_TARGET}} || exit 1
           ninja -C build -t missingdeps
 
@@ -1062,7 +1071,7 @@ jobs:
           # doesn't seem worth it.
           MTEST_TARGET: --slice ${{ matrix.slice}}/${{ matrix.num_slices}} ${{env.MTEST_TARGET}}
           ADDITIONAL_SETUP: |
-            call "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvarsall.bat" x64
+            call "%VCVARSALL%" x64
         run: *meson_test_world_cmd
 
       - *upload_logs_step

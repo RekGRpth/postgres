@@ -537,6 +537,7 @@ static void set_attnotnull(List **wqueue, Relation rel, AttrNumber attnum,
 static ObjectAddress ATExecSetNotNull(List **wqueue, Relation rel,
 									  char *conName, char *colName,
 									  bool recurse, bool recursing,
+									  bool parent_validated,
 									  LOCKMODE lockmode);
 static bool NotNullImpliedByRelConstraints(Relation rel, Form_pg_attribute attr);
 static bool ConstraintImpliedByRelConstraint(Relation scanrel,
@@ -5493,7 +5494,7 @@ ATExecCmd(List **wqueue, AlteredTableInfo *tab,
 			break;
 		case AT_SetNotNull:		/* ALTER COLUMN SET NOT NULL */
 			address = ATExecSetNotNull(wqueue, rel, NULL, cmd->name,
-									   cmd->recurse, false, lockmode);
+									   cmd->recurse, false, false, lockmode);
 			break;
 		case AT_SetExpression:
 			address = ATExecSetExpression(tab, rel, cmd->name, cmd->def, lockmode);
@@ -8532,10 +8533,19 @@ set_attnotnull(List **wqueue, Relation rel, AttrNumber attnum,
  *
  * We must recurse to child tables during execution, rather than using
  * ALTER TABLE's normal prep-time recursion.
+ *
+ * When recursing, parent_validated indicates that the constraint being
+ * propagated from the parent is validated.  A validated constraint on the
+ * parent guarantees that no row of any descendant is null, so it cannot be
+ * merged with an existing NOT VALID constraint on a child (that's an error).
+ * If the child has no constraint, one with matching validity is added, and
+ * that validity is also passed down when recursing.  parent_validated is
+ * not used at the top recursion level.
  */
 static ObjectAddress
 ATExecSetNotNull(List **wqueue, Relation rel, char *conName, char *colName,
-				 bool recurse, bool recursing, LOCKMODE lockmode)
+				 bool recurse, bool recursing, bool parent_validated,
+				 LOCKMODE lockmode)
 {
 	HeapTuple	tuple;
 	AttrNumber	attnum;
@@ -8594,6 +8604,21 @@ ATExecSetNotNull(List **wqueue, Relation rel, char *conName, char *colName,
 		 */
 		if (recursing)
 		{
+			/*
+			 * Throw an error if the existing constraint is NOT VALID but the
+			 * parent's constraint is validated; this is the same rule that
+			 * AdjustNotNullInheritance applies for ADD CONSTRAINT.
+			 */
+			if (parent_validated && !conForm->convalidated)
+				ereport(ERROR,
+						errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				/*- translator: first %s is a constraint characteristic, eg. NOT VALID */
+						errmsg("incompatible %s constraint \"%s\" on relation \"%s\"",
+							   "NOT VALID", NameStr(conForm->conname),
+							   RelationGetRelationName(rel)),
+						errhint("You might need to validate it using %s.",
+								"ALTER TABLE ... VALIDATE CONSTRAINT"));
+
 			if (pg_add_s16_overflow(conForm->coninhcount, 1,
 									&conForm->coninhcount))
 				ereport(ERROR,
@@ -8606,15 +8631,6 @@ ATExecSetNotNull(List **wqueue, Relation rel, char *conName, char *colName,
 			conForm->conislocal = true;
 			changed = true;
 		}
-		else if (!conForm->convalidated)
-		{
-			/*
-			 * Flip attnotnull and convalidated, and also validate the
-			 * constraint.
-			 */
-			return ATExecValidateConstraint(wqueue, rel, NameStr(conForm->conname),
-											recurse, recursing, lockmode);
-		}
 
 		if (changed)
 		{
@@ -8625,6 +8641,22 @@ ATExecSetNotNull(List **wqueue, Relation rel, char *conName, char *colName,
 			CatalogTupleUpdate(constr_rel, &tuple->t_self, tuple);
 			ObjectAddressSet(address, ConstraintRelationId, conForm->oid);
 			table_close(constr_rel, RowExclusiveLock);
+		}
+
+		/*
+		 * If the constraint is NOT VALID, SET NOT NULL on the target table
+		 * validates it, whether or not it was just made local above.
+		 * Validation reads the constraint again and rewrites it, so make our
+		 * own update visible first.
+		 */
+		if (!recursing && !conForm->convalidated)
+		{
+			if (changed)
+				CommandCounterIncrement();
+
+			/* Flip attnotnull and convalidated, and validate the constraint */
+			return ATExecValidateConstraint(wqueue, rel, NameStr(conForm->conname),
+											recurse, recursing, lockmode);
 		}
 
 		if (changed)
@@ -8668,14 +8700,27 @@ ATExecSetNotNull(List **wqueue, Relation rel, char *conName, char *colName,
 	constraint->is_no_inherit = is_no_inherit;
 	constraint->conname = conName;
 
+	/*
+	 * A constraint inherited from a NOT VALID one cannot be validated either,
+	 * since we don't scan for it here; create it NOT VALID too.
+	 */
+	if (recursing && !parent_validated)
+	{
+		constraint->skip_validation = true;
+		constraint->initially_valid = false;
+	}
+
 	/* and do it */
 	cooked = AddRelationNewConstraints(rel, NIL, list_make1(constraint),
 									   false, !recursing, false, NULL);
 	ccon = linitial(cooked);
 	ObjectAddressSet(address, ConstraintRelationId, ccon->conoid);
 
-	/* Mark pg_attribute.attnotnull for the column and queue validation */
-	set_attnotnull(wqueue, rel, attnum, true);
+	/*
+	 * Mark pg_attribute.attnotnull for the column, and queue validation if
+	 * the constraint is valid.
+	 */
+	set_attnotnull(wqueue, rel, attnum, !constraint->skip_validation);
 
 	InvokeObjectPostAlterHook(RelationRelationId,
 							  RelationGetRelid(rel), attnum);
@@ -8697,7 +8742,8 @@ ATExecSetNotNull(List **wqueue, Relation rel, char *conName, char *colName,
 			CommandCounterIncrement();
 
 			ATExecSetNotNull(wqueue, childrel, conName, colName,
-							 recurse, true, lockmode);
+							 recurse, true, !constraint->skip_validation,
+							 lockmode);
 			table_close(childrel, NoLock);
 		}
 	}
@@ -8939,8 +8985,9 @@ ATExecAddIdentity(Relation rel, const char *colName,
 		if (!conForm->convalidated)
 			ereport(ERROR,
 					errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					errmsg("incompatible NOT VALID constraint \"%s\" on relation \"%s\"",
-						   NameStr(conForm->conname), RelationGetRelationName(rel)),
+			/*- translator: first %s is a constraint characteristic, eg. NOT VALID */
+					errmsg("incompatible %s constraint \"%s\" on relation \"%s\"",
+						   "NOT VALID", NameStr(conForm->conname), RelationGetRelationName(rel)),
 					errhint("You might need to validate it using %s.",
 							"ALTER TABLE ... VALIDATE CONSTRAINT"));
 	}
@@ -13749,7 +13796,8 @@ ATExecAlterConstrInheritability(List **wqueue, ATAlterConstraint *cmdcon,
 			Relation	childrel = table_open(childoid, NoLock);
 
 			addr = ATExecSetNotNull(wqueue, childrel, NameStr(currcon->conname),
-									colName, true, true, lockmode);
+									colName, true, true, currcon->convalidated,
+									lockmode);
 			if (OidIsValid(addr.objectId))
 				CommandCounterIncrement();
 			table_close(childrel, NoLock);
@@ -17580,12 +17628,18 @@ ATExecChangeOwner(Oid relationOid, Oid newOwnerId, bool recursing, LOCKMODE lock
 		/*
 		 * Update owner dependency reference, if any.  A composite type has
 		 * none, because it's tracked for the pg_type entry instead of here;
-		 * indexes and TOAST tables don't have their own entries either.
+		 * indexes, TOAST tables, and conflict log tables don't have their own
+		 * entries either. Unlike TOAST tables, conflict log tables can carry
+		 * explicit ACL grants, so drop any ACL dependency for the new owner
+		 * without recording an owner dependency.
 		 */
-		if (tuple_class->relkind != RELKIND_COMPOSITE_TYPE &&
-			tuple_class->relkind != RELKIND_INDEX &&
-			tuple_class->relkind != RELKIND_PARTITIONED_INDEX &&
-			tuple_class->relkind != RELKIND_TOASTVALUE)
+		if (IsConflictLogTableClass(tuple_class))
+			deleteOwnerAclDependencies(RelationRelationId, relationOid,
+									   newOwnerId);
+		else if (tuple_class->relkind != RELKIND_COMPOSITE_TYPE &&
+				 tuple_class->relkind != RELKIND_INDEX &&
+				 tuple_class->relkind != RELKIND_PARTITIONED_INDEX &&
+				 tuple_class->relkind != RELKIND_TOASTVALUE)
 			changeDependencyOnOwner(RelationRelationId, relationOid,
 									newOwnerId);
 
@@ -18966,21 +19020,24 @@ MergeAttributesIntoExisting(Relation child_rel, Relation parent_rel, bool ispart
  * Currently all constraints in parent must be present in the child. One day we
  * may consider adding new constraints like CREATE TABLE does.
  *
- * XXX This is O(N^2) which may be an issue with tables with hundreds of
- * constraints. As long as tables have more like 10 constraints it shouldn't be
- * a problem though. Even 100 constraints ought not be the end of the world.
- *
  * XXX See MergeWithExistingConstraint too if you change this code.
  */
 static void
 MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 {
+	MemoryContext cxt;
+	MemoryContext oldcxt;
 	Relation	constraintrel;
 	SysScanDesc parent_scan;
 	ScanKeyData parent_key;
 	HeapTuple	parent_tuple;
 	Oid			parent_relid = RelationGetRelid(parent_rel);
-	AttrMap    *attmap;
+	HeapTuple  *child_notnulls = NULL;	/* indexed by parent attnum - 1 */
+
+	cxt = AllocSetContextCreate(CurrentMemoryContext,
+								"MergeConstraintsIntoExisting",
+								ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(cxt);
 
 	constraintrel = table_open(ConstraintRelationId, RowExclusiveLock);
 
@@ -18992,18 +19049,12 @@ MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 	parent_scan = systable_beginscan(constraintrel, ConstraintRelidTypidNameIndexId,
 									 true, NULL, 1, &parent_key);
 
-	attmap = build_attrmap_by_name(RelationGetDescr(parent_rel),
-								   RelationGetDescr(child_rel),
-								   true);
-
 	while (HeapTupleIsValid(parent_tuple = systable_getnext(parent_scan)))
 	{
 		Form_pg_constraint parent_con = (Form_pg_constraint) GETSTRUCT(parent_tuple);
-		SysScanDesc child_scan;
-		ScanKeyData child_key;
-		HeapTuple	child_tuple;
 		AttrNumber	parent_attno;
-		bool		found = false;
+		Form_pg_constraint child_con;
+		HeapTuple	child_copy = NULL;
 
 		if (parent_con->contype != CONSTRAINT_CHECK &&
 			parent_con->contype != CONSTRAINT_NOTNULL)
@@ -19018,129 +19069,100 @@ MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 		else
 			parent_attno = InvalidAttrNumber;
 
-		/* Search for a child constraint matching this one */
-		ScanKeyInit(&child_key,
-					Anum_pg_constraint_conrelid,
-					BTEqualStrategyNumber, F_OIDEQ,
-					ObjectIdGetDatum(RelationGetRelid(child_rel)));
-		child_scan = systable_beginscan(constraintrel, ConstraintRelidTypidNameIndexId,
-										true, NULL, 1, &child_key);
-
-		while (HeapTupleIsValid(child_tuple = systable_getnext(child_scan)))
+		/*
+		 * Search for a child constraint matching this one.  CHECK constraints
+		 * are matched by constraint name, NOT NULL constraints by attribute
+		 * number.
+		 */
+		if (parent_con->contype == CONSTRAINT_CHECK)
 		{
-			Form_pg_constraint child_con = (Form_pg_constraint) GETSTRUCT(child_tuple);
-			HeapTuple	child_copy;
+			SysScanDesc child_scan;
+			ScanKeyData child_key[3];
+			HeapTuple	child_tuple;
 
-			if (child_con->contype != parent_con->contype)
-				continue;
+			ScanKeyInit(&child_key[0],
+						Anum_pg_constraint_conrelid,
+						BTEqualStrategyNumber, F_OIDEQ,
+						ObjectIdGetDatum(RelationGetRelid(child_rel)));
+			ScanKeyInit(&child_key[1],
+						Anum_pg_constraint_contypid,
+						BTEqualStrategyNumber, F_OIDEQ,
+						ObjectIdGetDatum(InvalidOid));
+			ScanKeyInit(&child_key[2],
+						Anum_pg_constraint_conname,
+						BTEqualStrategyNumber, F_NAMEEQ,
+						NameGetDatum(&parent_con->conname));
+			child_scan = systable_beginscan(constraintrel, ConstraintRelidTypidNameIndexId,
+											true, NULL, 3, child_key);
 
-			/*
-			 * CHECK constraint are matched by constraint name, NOT NULL ones
-			 * by attribute number.
-			 */
-			if (child_con->contype == CONSTRAINT_CHECK)
+			/* There can be at most one matching row */
+			child_tuple = systable_getnext(child_scan);
+			if (HeapTupleIsValid(child_tuple))
 			{
-				if (strcmp(NameStr(parent_con->conname),
-						   NameStr(child_con->conname)) != 0)
-					continue;
-			}
-			else if (child_con->contype == CONSTRAINT_NOTNULL)
-			{
-				Form_pg_attribute parent_attr;
-				Form_pg_attribute child_attr;
-				AttrNumber	child_attno;
-
-				parent_attr = TupleDescAttr(parent_rel->rd_att, parent_attno - 1);
-				child_attno = extractNotNullColumn(child_tuple);
-				if (parent_attno != attmap->attnums[child_attno - 1])
-					continue;
-
-				child_attr = TupleDescAttr(child_rel->rd_att, child_attno - 1);
-				/* there shouldn't be constraints on dropped columns */
-				if (parent_attr->attisdropped || child_attr->attisdropped)
-					elog(ERROR, "found not-null constraint on dropped columns");
+				child_con = (Form_pg_constraint) GETSTRUCT(child_tuple);
+				if (child_con->contype == CONSTRAINT_CHECK)
+					child_copy = heap_copytuple(child_tuple);
 			}
 
-			if (child_con->contype == CONSTRAINT_CHECK &&
-				!constraints_equivalent(parent_tuple, child_tuple, RelationGetDescr(constraintrel)))
-				ereport(ERROR,
-						(errcode(ERRCODE_DATATYPE_MISMATCH),
-						 errmsg("child table \"%s\" has different definition for check constraint \"%s\"",
-								RelationGetRelationName(child_rel), NameStr(parent_con->conname))));
-
+			systable_endscan(child_scan);
+		}
+		else
+		{
 			/*
-			 * If the child constraint is "no inherit" then cannot merge
+			 * First time through, collect all the child's not-null
+			 * constraints, on columns that are also present in the parent,
+			 * into 'child_notnulls'.
 			 */
-			if (child_con->connoinherit)
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-						 errmsg("constraint \"%s\" conflicts with non-inherited constraint on child table \"%s\"",
-								NameStr(child_con->conname), RelationGetRelationName(child_rel))));
-
-			/*
-			 * If the child constraint is "not valid" then cannot merge with a
-			 * valid parent constraint
-			 */
-			if (parent_con->convalidated && child_con->conenforced &&
-				!child_con->convalidated)
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-						 errmsg("constraint \"%s\" conflicts with NOT VALID constraint on child table \"%s\"",
-								NameStr(child_con->conname), RelationGetRelationName(child_rel))));
-
-			/*
-			 * A NOT ENFORCED child constraint cannot be merged with an
-			 * ENFORCED parent constraint. However, the reverse is allowed,
-			 * where the child constraint is ENFORCED.
-			 */
-			if (parent_con->conenforced && !child_con->conenforced)
-				ereport(ERROR,
-						(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
-						 errmsg("constraint \"%s\" conflicts with NOT ENFORCED constraint on child table \"%s\"",
-								NameStr(child_con->conname), RelationGetRelationName(child_rel))));
-
-			/*
-			 * OK, bump the child constraint's inheritance count.  (If we fail
-			 * later on, this change will just roll back.)
-			 */
-			child_copy = heap_copytuple(child_tuple);
-			child_con = (Form_pg_constraint) GETSTRUCT(child_copy);
-
-			if (pg_add_s16_overflow(child_con->coninhcount, 1,
-									&child_con->coninhcount))
-				ereport(ERROR,
-						errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						errmsg("too many inheritance parents"));
-
-			/*
-			 * In case of partitions, an inherited constraint must be
-			 * inherited only once since it cannot have multiple parents and
-			 * it is never considered local.
-			 */
-			if (parent_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+			if (child_notnulls == NULL)
 			{
-				Assert(child_con->coninhcount == 1);
-				child_con->conislocal = false;
+				AttrMap    *attmap;
+				SysScanDesc child_scan;
+				ScanKeyData child_key;
+				HeapTuple	child_tuple;
+
+				child_notnulls = palloc0_array(HeapTuple,
+											   RelationGetNumberOfAttributes(parent_rel));
+
+				attmap = build_attrmap_by_name(RelationGetDescr(parent_rel),
+											   RelationGetDescr(child_rel),
+											   true);
+
+				ScanKeyInit(&child_key,
+							Anum_pg_constraint_conrelid,
+							BTEqualStrategyNumber, F_OIDEQ,
+							ObjectIdGetDatum(RelationGetRelid(child_rel)));
+				child_scan = systable_beginscan(constraintrel, ConstraintRelidTypidNameIndexId,
+												true, NULL, 1, &child_key);
+
+				while (HeapTupleIsValid(child_tuple = systable_getnext(child_scan)))
+				{
+					AttrNumber	child_attno;
+					AttrNumber	child_parent_attno;
+
+					child_con = (Form_pg_constraint) GETSTRUCT(child_tuple);
+					if (child_con->contype != CONSTRAINT_NOTNULL)
+						continue;
+
+					child_attno = extractNotNullColumn(child_tuple);
+					child_parent_attno = attmap->attnums[child_attno - 1];
+					if (child_parent_attno > 0)
+						child_notnulls[child_parent_attno - 1] = heap_copytuple(child_tuple);
+				}
+
+				systable_endscan(child_scan);
 			}
 
-			CatalogTupleUpdate(constraintrel, &child_copy->t_self, child_copy);
-			heap_freetuple(child_copy);
-
-			found = true;
-			break;
+			child_copy = child_notnulls[parent_attno - 1];
 		}
 
-		systable_endscan(child_scan);
-
-		if (!found)
+		/* Complain if the child table is missing the constraint */
+		if (!HeapTupleIsValid(child_copy))
 		{
 			if (parent_con->contype == CONSTRAINT_NOTNULL)
 				ereport(ERROR,
 						errcode(ERRCODE_DATATYPE_MISMATCH),
 						errmsg("column \"%s\" in child table \"%s\" must be marked NOT NULL",
-							   get_attname(parent_relid,
-										   extractNotNullColumn(parent_tuple),
-										   false),
+							   get_attname(parent_relid, parent_attno, false),
 							   RelationGetRelationName(child_rel)));
 
 			ereport(ERROR,
@@ -19148,10 +19170,76 @@ MergeConstraintsIntoExisting(Relation child_rel, Relation parent_rel)
 					 errmsg("child table is missing constraint \"%s\"",
 							NameStr(parent_con->conname))));
 		}
+
+		child_con = (Form_pg_constraint) GETSTRUCT(child_copy);
+
+		if (child_con->contype == CONSTRAINT_CHECK &&
+			!constraints_equivalent(parent_tuple, child_copy, RelationGetDescr(constraintrel)))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("child table \"%s\" has different definition for check constraint \"%s\"",
+							RelationGetRelationName(child_rel), NameStr(parent_con->conname))));
+
+		/*
+		 * If the child constraint is "no inherit" then cannot merge
+		 */
+		if (child_con->connoinherit)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("constraint \"%s\" conflicts with non-inherited constraint on child table \"%s\"",
+							NameStr(child_con->conname), RelationGetRelationName(child_rel))));
+
+		/*
+		 * If the child constraint is "not valid" then cannot merge with a
+		 * valid parent constraint
+		 */
+		if (parent_con->convalidated && child_con->conenforced &&
+			!child_con->convalidated)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("constraint \"%s\" conflicts with NOT VALID constraint on child table \"%s\"",
+							NameStr(child_con->conname), RelationGetRelationName(child_rel))));
+
+		/*
+		 * A NOT ENFORCED child constraint cannot be merged with an ENFORCED
+		 * parent constraint. However, the reverse is allowed, where the child
+		 * constraint is ENFORCED.
+		 */
+		if (parent_con->conenforced && !child_con->conenforced)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("constraint \"%s\" conflicts with NOT ENFORCED constraint on child table \"%s\"",
+							NameStr(child_con->conname), RelationGetRelationName(child_rel))));
+
+		/*
+		 * OK, bump the child constraint's inheritance count.  (If we fail
+		 * later on, this change will just roll back.)  The tuple is our own
+		 * copy, so we can scribble on it.
+		 */
+		if (pg_add_s16_overflow(child_con->coninhcount, 1,
+								&child_con->coninhcount))
+			ereport(ERROR,
+					errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					errmsg("too many inheritance parents"));
+
+		/*
+		 * In case of partitions, an inherited constraint must be inherited
+		 * only once since it cannot have multiple parents and it is never
+		 * considered local.
+		 */
+		if (parent_rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
+		{
+			Assert(child_con->coninhcount == 1);
+			child_con->conislocal = false;
+		}
+
+		CatalogTupleUpdate(constraintrel, &child_copy->t_self, child_copy);
 	}
 
 	systable_endscan(parent_scan);
 	table_close(constraintrel, RowExclusiveLock);
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(cxt);
 }
 
 /*
