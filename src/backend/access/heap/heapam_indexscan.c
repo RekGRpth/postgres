@@ -23,6 +23,36 @@
 #include "storage/predicate.h"
 
 
+/*
+ * heapam's per-batch private opaque area (only used during index-only scans).
+ *
+ * Maintains a per-batch visibility information cache, populated on demand
+ * using the visibility map.  It is important that we set each batch item's
+ * batchvis[] entry exactly once (or not at all).
+ */
+typedef struct HeapBatchData
+{
+	/*
+	 * Range of batchvis[] entries with valid visibility info, in items[]-wise
+	 * terms.  An item's visibility is cached iff firstVisSet <= item <=
+	 * lastVisSet.
+	 */
+	int			firstVisSet;	/* first valid batchvis[] entry, or > last */
+	int			lastVisSet;		/* last valid batchvis[] entry, or < first */
+
+	/* maxitemsbatch-many all-visible states, valid only within range */
+	bool		batchvis[FLEXIBLE_ARRAY_MEMBER];
+} HeapBatchData;
+
+#define HEAP_BATCH_VIS_CACHED(hbatch, item) \
+	((item) >= (hbatch)->firstVisSet && (item) <= (hbatch)->lastVisSet)
+
+static bool heapam_index_plain_batch_getnext_slot(IndexScanDesc scan,
+												  ScanDirection direction,
+												  TupleTableSlot *slot);
+static bool heapam_index_only_batch_getnext_slot(IndexScanDesc scan,
+												 ScanDirection direction,
+												 TupleTableSlot *slot);
 static bool heapam_index_plain_tuple_getnext_slot(IndexScanDesc scan,
 												  ScanDirection direction,
 												  TupleTableSlot *slot);
@@ -32,14 +62,39 @@ static bool heapam_index_only_tuple_getnext_slot(IndexScanDesc scan,
 static pg_always_inline bool heapam_index_getnext_slot(IndexScanDesc scan,
 													   ScanDirection direction,
 													   TupleTableSlot *slot,
+													   bool amgetbatch,
 													   bool index_only);
 static pg_always_inline bool heapam_index_heap_fetch(IndexScanDesc scan,
 													 IndexScanHeapData *hscan,
 													 TupleTableSlot *slot,
+													 ScanDirection direction,
+													 bool amgetbatch,
 													 bool index_only);
-static pg_noinline bool heapam_index_only_heap_fetch(IndexScanDesc scan);
-static pg_noinline void heapam_index_kill_item(IndexScanDesc scan);
+static inline bool heapam_index_scanpos_lastinblock(IndexScanDesc scan,
+													IndexScanHeapData *hscan,
+													ScanDirection direction);
+static pg_noinline bool heapam_index_only_heap_fetch(IndexScanDesc scan,
+													 bool amgetbatch);
+static pg_noinline void heapam_index_kill_item(IndexScanDesc scan,
+											   bool amgetbatch);
 static inline bool heapam_index_visited_pages_exceeded(IndexScanDesc scan);
+static inline bool heapam_index_vm_all_visible(IndexScanDesc scan,
+											   IndexScanHeapData *hscan,
+											   BlockNumber heapblkno);
+static pg_always_inline bool heapam_index_batch_getnext_tid(IndexScanDesc scan,
+															ScanDirection direction,
+															bool *all_visible);
+static inline void heapam_index_set_scanpos_tid(IndexScanDesc scan,
+												IndexScanHeapData *hscan,
+												ScanDirection direction,
+												IndexScanBatch scanBatch,
+												BatchRingItemPos *scanPos,
+												bool *all_visible);
+static pg_noinline void heapam_index_batch_pos_visibility(IndexScanDesc scan,
+														  ScanDirection direction,
+														  IndexScanBatch batch,
+														  HeapBatchData *hbatch,
+														  BatchRingItemPos *pos);
 
 /*
  * TID-based lookup used by constraint enforcement code (e.g., unique index
@@ -75,35 +130,99 @@ heapam_index_scan_begin(IndexScanDesc scan, uint32 flags)
 {
 	IndexScanHeapData *hscan = palloc0_object(IndexScanHeapData);
 
-	hscan->xs_cbuf = InvalidBuffer;
+	/* Current heap block state */
+	Assert(hscan->xs_cbuf == InvalidBuffer);
 	hscan->xs_blk = InvalidBlockNumber;
-	hscan->xs_vmbuffer = InvalidBuffer;
+
+	/* VM related state */
+	Assert(hscan->xs_vmbuffer == InvalidBuffer);
+	hscan->xs_vm_items = 1;
 
 	/* Remember if scan is read-only */
 	hscan->xs_readonly = (flags & SO_HINT_REL_READ_ONLY) != 0;
 
+	/* Pin transfer optimization state */
+	Assert(!hscan->xs_finalseen);
+
 	/* Resolve which xs_getnext_slot implementation to use for this scan */
-	if (scan->xs_want_itup)
-		scan->xs_getnext_slot = heapam_index_only_tuple_getnext_slot;
+	if (scan->usebatchring)
+	{
+		/* amgetbatch index AM */
+		Assert(scan->maxitemsbatch > 0);
+
+		if (scan->xs_want_itup)
+		{
+			scan->xs_getnext_slot = heapam_index_only_batch_getnext_slot;
+
+			/*
+			 * Index-only scans cache visibility info in a HeapBatchData per
+			 * batch: a fixed-size header followed by a per-item batchvis[]
+			 * array (one bool per batch item)
+			 */
+			scan->batch_table_opaque_size = offsetof(HeapBatchData, batchvis) +
+				sizeof(bool) * scan->maxitemsbatch;
+		}
+		else
+			scan->xs_getnext_slot = heapam_index_plain_batch_getnext_slot;
+	}
 	else
-		scan->xs_getnext_slot = heapam_index_plain_tuple_getnext_slot;
+	{
+		/* amgettuple index AM */
+		if (scan->xs_want_itup)
+			scan->xs_getnext_slot = heapam_index_only_tuple_getnext_slot;
+		else
+			scan->xs_getnext_slot = heapam_index_plain_tuple_getnext_slot;
+	}
 
 	/* Expose heapam's private scan state through the scan's opaque pointer */
 	scan->xs_table_opaque = hscan;
 }
 
+/*
+ * Initialize the heap table AM's per-batch opaque area
+ */
 void
-heapam_index_scan_reset(IndexScanDesc scan)
+heapam_index_scan_batch_init(IndexScanDesc scan, IndexScanBatch batch)
+{
+	HeapBatchData *hbatch;
+
+	/*
+	 * The core code should only call here during index-only scans.  heapam
+	 * plain index scans don't request a HeapBatchData area at all.
+	 */
+	Assert(scan->xs_want_itup && scan->usebatchring);
+
+	/* Resetting the valid range makes it safe to use/recycle the batch */
+	hbatch = index_scan_batch_table_area(scan, batch);
+	hbatch->firstVisSet = INT_MAX;
+	hbatch->lastVisSet = -1;
+}
+
+/*
+ * Reset table AM index scan state in preparation for a rescan
+ */
+void
+heapam_index_scan_rescan(IndexScanDesc scan)
 {
 	IndexScanHeapData *hscan = (IndexScanHeapData *) scan->xs_table_opaque;
+
+	/* Rescans should avoid an excessive number of VM lookups */
+	hscan->xs_vm_items = 1;
 
 	/* Heap fetches from the last rescan don't count towards this limit */
 	hscan->xs_blkswitch_count = 0;
 
+	/* Reset batch ring buffer state */
+	if (scan->usebatchring)
+		tableam_index_batchscan_reset(scan);
+
 	/*
 	 * Deliberately avoid dropping pins now held in xs_cbuf and xs_vmbuffer.
 	 * This saves cycles during certain tight nested loop joins (it can avoid
-	 * repeated pinning and unpinning of the same buffer across rescans).
+	 * repeated pinning and unpinning of the same buffer across rescans). This
+	 * only works because we also don't reset xs_finalseen.  If we did, the
+	 * scan would transfer its xs_cbuf pin to the slot along with the final
+	 * tuple of each rescan, and there would be no pin left to keep.
 	 */
 }
 
@@ -120,7 +239,35 @@ heapam_index_scan_end(IndexScanDesc scan)
 	if (BufferIsValid(hscan->xs_vmbuffer))
 		ReleaseBuffer(hscan->xs_vmbuffer);
 
+	/* Free all batch related resources */
+	if (scan->usebatchring)
+		tableam_index_batchscan_end(scan);
+
 	pfree(hscan);
+}
+
+/*
+ * Save batch ring buffer's current scanPos as its markPos
+ */
+void
+heapam_index_scan_markpos(IndexScanDesc scan)
+{
+	Assert(scan->usebatchring);
+	Assert(scan->indexRelation->rd_indam->amcanmarkpos);
+
+	tableam_index_batchscan_markpos(scan);
+}
+
+/*
+ * Restore batch ring buffer's markPos into its scanPos
+ */
+void
+heapam_index_scan_restrpos(IndexScanDesc scan)
+{
+	Assert(scan->usebatchring);
+	Assert(scan->indexRelation->rd_indam->amcanmarkpos);
+
+	tableam_index_batchscan_restrpos(scan);
 }
 
 /*
@@ -285,16 +432,40 @@ heap_hot_search_buffer(ItemPointer tid, Relation relation, Buffer buffer,
 	return false;
 }
 
+/* xs_getnext_slot callback: amgetbatch, plain index scan */
+static bool
+heapam_index_plain_batch_getnext_slot(IndexScanDesc scan,
+									  ScanDirection direction,
+									  TupleTableSlot *slot)
+{
+	Assert(!scan->xs_want_itup && scan->usebatchring);
+	Assert(scan->indexRelation->rd_indam->amgetbatch != NULL);
+
+	return heapam_index_getnext_slot(scan, direction, slot, true, false);
+}
+
+/* xs_getnext_slot callback: amgetbatch, index-only scan */
+static bool
+heapam_index_only_batch_getnext_slot(IndexScanDesc scan,
+									 ScanDirection direction,
+									 TupleTableSlot *slot)
+{
+	Assert(scan->xs_want_itup && scan->usebatchring);
+	Assert(scan->indexRelation->rd_indam->amgetbatch != NULL);
+
+	return heapam_index_getnext_slot(scan, direction, slot, true, true);
+}
+
 /* xs_getnext_slot callback: amgettuple, plain index scan */
 static bool
 heapam_index_plain_tuple_getnext_slot(IndexScanDesc scan,
 									  ScanDirection direction,
 									  TupleTableSlot *slot)
 {
-	Assert(!scan->xs_want_itup);
+	Assert(!scan->xs_want_itup && !scan->usebatchring);
 	Assert(scan->indexRelation->rd_indam->amgettuple != NULL);
 
-	return heapam_index_getnext_slot(scan, direction, slot, false);
+	return heapam_index_getnext_slot(scan, direction, slot, false, false);
 }
 
 /* xs_getnext_slot callback: amgettuple, index-only scan */
@@ -303,25 +474,25 @@ heapam_index_only_tuple_getnext_slot(IndexScanDesc scan,
 									 ScanDirection direction,
 									 TupleTableSlot *slot)
 {
-	Assert(scan->xs_want_itup);
+	Assert(scan->xs_want_itup && !scan->usebatchring);
 	Assert(scan->indexRelation->rd_indam->amgettuple != NULL);
 
-	return heapam_index_getnext_slot(scan, direction, slot, true);
+	return heapam_index_getnext_slot(scan, direction, slot, false, true);
 }
 
 /*
- * Common implementation for both heapam_index_*_getnext_slot variants.
+ * Common implementation for all four heapam_index_*_getnext_slot variants.
  *
  * The result is true if a tuple satisfying the scan keys and the snapshot was
  * found, false otherwise.  This is per the table_index_getnext_slot
  * interface.
  *
- * The index_only parameter is a compile-time constant at each call site,
- * allowing the compiler to specialize the code for each variant.
+ * The amgetbatch and index_only parameters are compile-time constants at each
+ * call site, allowing the compiler to specialize the code for each variant.
  */
 static pg_always_inline bool
 heapam_index_getnext_slot(IndexScanDesc scan, ScanDirection direction,
-						  TupleTableSlot *slot, bool index_only)
+						  TupleTableSlot *slot, bool amgetbatch, bool index_only)
 {
 	Assert(TransactionIdIsValid(RecentXmin));
 	Assert(index_only || scan->xs_visited_pages_limit == 0);
@@ -339,8 +510,18 @@ heapam_index_getnext_slot(IndexScanDesc scan, ScanDirection direction,
 		Assert(!index_only || !scan->xs_heap_continue);
 		if (index_only || likely(!scan->xs_heap_continue))
 		{
-			if (!tableam_index_getnext_tid(scan, direction))
-				return false;
+			if (amgetbatch)
+			{
+				if (!heapam_index_batch_getnext_tid(scan, direction,
+													index_only ? &all_visible :
+													NULL))
+					return false;
+			}
+			else				/* amgettuple */
+			{
+				if (!tableam_index_getnext_tid(scan, direction))
+					return false;
+			}
 		}
 
 		/* The scan's next TID was set in scan->xs_heaptid for us */
@@ -351,24 +532,22 @@ heapam_index_getnext_slot(IndexScanDesc scan, ScanDirection direction,
 		if (!index_only)
 		{
 			/* Plain index scan */
-			if (!heapam_index_heap_fetch(scan, hscan, slot, false))
+			if (!heapam_index_heap_fetch(scan, hscan, slot, direction,
+										 amgetbatch, false))
 				continue;		/* no visible tuple, try next index entry */
 		}
 		else
 		{
-			/*
-			 * Note: VM_ALL_VISIBLE does not lock the visibility map buffer,
-			 * so the result could be slightly stale.  See the comments above
-			 * visibilitymap_get_status for why this is okay.
-			 */
-			all_visible = VM_ALL_VISIBLE(scan->heapRelation,
-										 ItemPointerGetBlockNumber(&scan->xs_heaptid),
-										 &hscan->xs_vmbuffer);
+			/* amgetbatch case already set all_visible; amgettuple did not */
+			if (!amgetbatch)
+				all_visible =
+					heapam_index_vm_all_visible(scan, hscan,
+												ItemPointerGetBlockNumber(&scan->xs_heaptid));
 
 			if (unlikely(!all_visible))
 			{
 				/* Page isn't all-visible, so need a heap fetch */
-				if (!heapam_index_only_heap_fetch(scan))
+				if (!heapam_index_only_heap_fetch(scan, amgetbatch))
 				{
 					/* No visible tuple */
 					if (heapam_index_visited_pages_exceeded(scan))
@@ -376,19 +555,6 @@ heapam_index_getnext_slot(IndexScanDesc scan, ScanDirection direction,
 
 					continue;	/* try next index entry */
 				}
-			}
-			else
-			{
-				/*
-				 * Index-only scan with all-visible item.
-				 *
-				 * We won't access the heap, so we'll need to take a predicate
-				 * lock explicitly, as if we had.  For now we do that at page
-				 * level.
-				 */
-				PredicateLockPage(scan->heapRelation,
-								  ItemPointerGetBlockNumber(&scan->xs_heaptid),
-								  scan->xs_snapshot);
 			}
 
 			/*
@@ -415,17 +581,21 @@ heapam_index_getnext_slot(IndexScanDesc scan, ScanDirection direction,
  * because of HOT chains, although when using an MVCC snapshot it should be
  * impossible for more than one such tuple to exist.)
  *
- * Plain index scans have us store the tuple in their slot, and its buffer
- * stays pinned until a later call here (or heapam_index_scan_end) releases
- * it.  Index-only scans just need us to verify tuple visibility, so they pass
- * a NULL slot.
+ * Plain index scans have us store the tuple in their slot.  The scan keeps
+ * its own pin on the tuple's buffer (in xs_cbuf) until a later call here (or
+ * a call to heapam_index_scan_end) releases it.  The exception is a tuple
+ * that is the only one the scan is expected to fetch from its heap block:
+ * we transfer the pin to the slot along with it, and leave no pin in xs_cbuf.
+ * Index-only scans just need us to verify tuple visibility, so they pass a
+ * NULL slot.
  *
  * When the TID's whole HOT chain turns out to be dead, we arrange for the
  * index AM to kill its entry for the TID before returning false.
  */
 static pg_always_inline bool
 heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
-						TupleTableSlot *slot, bool index_only)
+						TupleTableSlot *slot, ScanDirection direction,
+						bool amgetbatch, bool index_only)
 {
 	Relation	rel = scan->heapRelation;
 	ItemPointer tid = &scan->xs_heaptid;
@@ -464,6 +634,18 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
 		/* We're switching to a new heap block, so count it */
 		hscan->xs_blkswitch_count++;
 
+		/*
+		 * Drop the slot's pin on the old heap block (if any) before we pin
+		 * the new one, while the old buffer is likely still the one in
+		 * bufmgr's one-entry private refcount cache.  Leaving this to
+		 * ExecStoreBufferHeapTuple would be slower.  (The pin transfer logic
+		 * below also needs this.  It only runs with an empty slot, which
+		 * avoids useless calls to heapam_index_scanpos_lastinblock once the
+		 * slot holds a tuple from xs_blk.)
+		 */
+		if (!index_only && !TTS_EMPTY(slot))
+			ExecClearTuple(slot);
+
 		if (BufferIsValid(hscan->xs_cbuf))
 			ReleaseBuffer(hscan->xs_cbuf);
 
@@ -499,9 +681,33 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
 			 * Only with a non-MVCC snapshot can more than one HOT chain
 			 * member be visible, so only then must we keep walking the chain
 			 */
-			scan->xs_heap_continue = !IsMVCCLikeSnapshot(snapshot);
+			scan->xs_heap_continue = !scan->MVCCScan;
 
-			ExecStoreBufferHeapTuple(heapTuple, slot, hscan->xs_cbuf);
+			/*
+			 * Transfer the scan's xs_cbuf pin to the slot when this is the
+			 * only tuple that the scan is expected to fetch from the current
+			 * heap block, so that the slot never takes its own pin on the
+			 * block.  The slot is empty when this is the first tuple that we
+			 * store from the block (see our earlier ExecClearTuple call), and
+			 * heapam_index_scanpos_lastinblock checks if it is also the last.
+			 *
+			 * We make the soft assumption that the scan will continue in the
+			 * current direction, without a rescan.  When that assumption is
+			 * wrong, we will have to read the block again.
+			 */
+			if (amgetbatch && TTS_EMPTY(slot) && !scan->xs_heap_continue &&
+				heapam_index_scanpos_lastinblock(scan, hscan, direction))
+			{
+				/* transfer the pin taken at the block switch above */
+				ExecStorePinnedBufferHeapTuple(heapTuple, slot, hscan->xs_cbuf);
+				hscan->xs_cbuf = InvalidBuffer;
+				hscan->xs_blk = InvalidBlockNumber;
+			}
+			else
+			{
+				/* slot keeps its own pin, or takes one if it has none */
+				ExecStoreBufferHeapTuple(heapTuple, slot, hscan->xs_cbuf);
+			}
 
 			Assert(slot->tts_tableOid == RelationGetRelid(rel));
 		}
@@ -525,10 +731,66 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
 		scan->xs_heap_continue = false;
 
 		if (unlikely(all_dead))
-			heapam_index_kill_item(scan);
+			heapam_index_kill_item(scan, amgetbatch);
 	}
 
 	return got_heap_tuple;
+}
+
+/*
+ * heapam_index_heap_fetch helper function for amgetbatch plain index scans.
+ *
+ * Is the scanPos item the last one that the scan is expected to return from
+ * its heap block?  "Last" is in terms of the caller's scan direction.
+ */
+static inline bool
+heapam_index_scanpos_lastinblock(IndexScanDesc scan, IndexScanHeapData *hscan,
+								 ScanDirection direction)
+{
+	BatchRingItemPos *scanPos = &scan->batchringbuf.scanPos;
+	IndexScanBatch scanBatch = tableam_index_batch(scan, scanPos->batch);
+	int			nextItem;
+	bool		hasNext;
+
+	Assert(!scan->xs_want_itup);
+	Assert(ItemPointerGetBlockNumber(&scanBatch->items[scanPos->item].tableTid) ==
+		   hscan->xs_blk);
+
+	if (ScanDirectionIsForward(direction))
+	{
+		nextItem = scanPos->item + 1;
+		hasNext = (nextItem <= scanBatch->lastItem);
+	}
+	else
+	{
+		nextItem = scanPos->item - 1;
+		hasNext = (nextItem >= scanBatch->firstItem);
+	}
+
+	if (hasNext)
+		return ItemPointerGetBlockNumber(&scanBatch->items[nextItem].tableTid) !=
+			hscan->xs_blk;
+
+	if (!hscan->xs_finalseen &&
+		(ScanDirectionIsForward(direction) ?
+		 scanBatch->knownEndForward : scanBatch->knownEndBackward))
+	{
+		/*
+		 * This is the scan's final item (the last item from its last batch),
+		 * so no next item exists.  Scans that return a single tuple rely on
+		 * this.  We only report it the first time the scan reaches here (see
+		 * heapam_index_scan_rescan for an explanation).
+		 */
+		hscan->xs_finalseen = true;
+		return true;
+	}
+
+	/*
+	 * We deliberately don't consider the batch after scanBatch, because doing
+	 * so would add complexity for little benefit.  It's okay if we spuriously
+	 * return false.
+	 */
+	return false;
 }
 
 /*
@@ -539,11 +801,12 @@ heapam_index_heap_fetch(IndexScanDesc scan, IndexScanHeapData *hscan,
  * callback small.
  */
 static pg_noinline bool
-heapam_index_only_heap_fetch(IndexScanDesc scan)
+heapam_index_only_heap_fetch(IndexScanDesc scan, bool amgetbatch)
 {
 	IndexScanHeapData *hscan = (IndexScanHeapData *) scan->xs_table_opaque;
 
-	return heapam_index_heap_fetch(scan, hscan, NULL, true);
+	return heapam_index_heap_fetch(scan, hscan, NULL, NoMovementScanDirection,
+								   amgetbatch, true);
 }
 
 /*
@@ -553,17 +816,22 @@ heapam_index_only_heap_fetch(IndexScanDesc scan)
  * RelationGetIndexScan().
  */
 static pg_noinline void
-heapam_index_kill_item(IndexScanDesc scan)
+heapam_index_kill_item(IndexScanDesc scan, bool amgetbatch)
 {
 	if (scan->xactStartedInRecovery)
 		return;
 
-	/*
-	 * Tell amgettuple-based index AM to kill its entry for that TID.  The
-	 * next tableam_index_getnext_tid call will pass that along to the index
-	 * AM, before unsetting the flag again.
-	 */
-	scan->kill_prior_tuple = true;
+	if (amgetbatch)
+		tableam_index_scanpos_killitem(scan);
+	else						/* amgettuple */
+	{
+		/*
+		 * Tell amgettuple-based index AM to kill its entry for that TID.  The
+		 * next tableam_index_getnext_tid call will pass that along to the
+		 * index AM, before unsetting the flag again.
+		 */
+		scan->kill_prior_tuple = true;
+	}
 }
 
 /*
@@ -584,4 +852,294 @@ heapam_index_visited_pages_exceeded(IndexScanDesc scan)
 	hscan = (IndexScanHeapData *) scan->xs_table_opaque;
 
 	return hscan->xs_blkswitch_count > scan->xs_visited_pages_limit;
+}
+
+/*
+ * Is heap page heapblkno all-visible according to the visibility map?
+ */
+static inline bool
+heapam_index_vm_all_visible(IndexScanDesc scan, IndexScanHeapData *hscan,
+							BlockNumber heapblkno)
+{
+	/*
+	 * Note: VM_ALL_VISIBLE does not lock the visibility map buffer, so the
+	 * result could be slightly stale.  See the comments above
+	 * visibilitymap_get_status for why this is okay.
+	 */
+	if (!VM_ALL_VISIBLE(scan->heapRelation, heapblkno, &hscan->xs_vmbuffer))
+		return false;
+
+	/*
+	 * We won't access the heap, so take a predicate lock explicitly, as if we
+	 * had.  For now we do that at page level.
+	 */
+	PredicateLockPage(scan->heapRelation, heapblkno, scan->xs_snapshot);
+
+	return true;
+}
+
+/*
+ * Advance to the next TID from batch ring buffer, moving in the given scan
+ * direction.  Returns true when a TID was found (and saved in xs_heaptid),
+ * false when there are no more matches in the caller's scan direction.  Also
+ * sets *all_visible for item when caller passes a non-NULL arg.
+ */
+static pg_always_inline bool
+heapam_index_batch_getnext_tid(IndexScanDesc scan, ScanDirection direction,
+							   bool *all_visible)
+{
+	IndexScanHeapData *hscan = (IndexScanHeapData *) scan->xs_table_opaque;
+	BatchRingItemPos *scanPos = &scan->batchringbuf.scanPos;
+	IndexScanBatch scanBatch;
+
+	Assert(all_visible == NULL || scan->xs_want_itup);
+
+	/*
+	 * Attempt to increment the position of any existing loaded scanBatch
+	 * (always fails on first call here for the scan)
+	 */
+	if (tableam_index_scanpos_advance(scan, direction, &scanBatch, scanPos))
+	{
+		/*
+		 * Incremented scanPos within existing loaded scanBatch; save the new
+		 * position's TID for caller
+		 */
+		heapam_index_set_scanpos_tid(scan, hscan, direction, scanBatch,
+									 scanPos, all_visible);
+		return true;
+	}
+
+	/* Try to advance scanBatch to the next batch (or get the first batch) */
+	scanBatch = tableam_index_fetch_next_batch(scan, direction,
+											   scanBatch, scanPos);
+
+	if (!scanBatch)
+	{
+		/*
+		 * We're done; no more batches in the caller's scan direction.
+		 *
+		 * Note: the scan's scanBatch (if any) stays loaded, with scanPos one
+		 * step outside it.  The scan can therefore still change direction, or
+		 * restore a mark.
+		 */
+		return false;
+	}
+
+	/*
+	 * We have a new scanBatch, but scanPos hasn't been advanced to it just
+	 * yet.  Update batchringbuf and scanPos such that the scan can continue
+	 * with our new scanBatch.
+	 *
+	 * This will position scanPos to the start of our new scanBatch.  It will
+	 * also remove the old head batch/scanBatch from the batch ring buffer,
+	 * and release the underlying batch storage.
+	 */
+	tableam_index_scanpos_nextbatch(scan, direction, scanBatch);
+
+	/*
+	 * Positioned scanPos at the start of newly loaded scanBatch; save the new
+	 * position's TID for caller
+	 */
+	heapam_index_set_scanpos_tid(scan, hscan, direction, scanBatch, scanPos,
+								 all_visible);
+	return true;
+}
+
+/*
+ * Save the current scanPos/scanBatch item's TID in scan's xs_heaptid.  When
+ * all_visible isn't NULL (during an index-only scan), also sets item's
+ * visibility status in *all_visible.
+ *
+ * heapam_index_batch_getnext_tid helper function.
+ */
+static inline void
+heapam_index_set_scanpos_tid(IndexScanDesc scan, IndexScanHeapData *hscan,
+							 ScanDirection direction,
+							 IndexScanBatch scanBatch,
+							 BatchRingItemPos *scanPos,
+							 bool *all_visible)
+{
+	HeapBatchData *hbatch;
+
+	Assert((all_visible != NULL) == scan->xs_want_itup);
+
+	/* Set xs_heaptid for caller */
+	scan->xs_heaptid = scanBatch->items[scanPos->item].tableTid;
+
+	if (all_visible == NULL)
+		return;
+
+	/* Index-only scan */
+	scan->xs_itup = (IndexTuple) (scanBatch->tuples +
+								  scanBatch->items[scanPos->item].tupleOffset);
+
+	/*
+	 * Set visibility info for the current scanPos item (plus possibly some
+	 * additional items in the caller's scan direction) as needed
+	 */
+	hbatch = index_scan_batch_table_area(scan, scanBatch);
+	if (!HEAP_BATCH_VIS_CACHED(hbatch, scanPos->item))
+		heapam_index_batch_pos_visibility(scan, direction,
+										  scanBatch, hbatch, scanPos);
+
+	/* Set all_visible for caller using that visibility info */
+	*all_visible = hbatch->batchvis[scanPos->item];
+}
+
+/*
+ * Get visibility information for caller's item.
+ *
+ * Called during amgetbatch index-only scans.  We always make sure that the
+ * visibility of caller's item (an offset into caller's batch->items[] array)
+ * has been set in its batch's batchvis[].  We might also set visibility info
+ * for other items from caller's batch more proactively when that makes sense.
+ *
+ * Every item has its batchvis[] entry set exactly once (or never).  We make
+ * sure that the scan has a fixed picture of which blocks it'll need to fetch
+ * in the near future.  If caller's position's item (or other nearby items)
+ * already have a valid batchvis[] entry, we must avoid clobbering that entry.
+ *
+ * We keep two competing considerations in balance when determining whether to
+ * check additional items: the need to keep the cost of visibility map access
+ * under control when most items will never be returned by the scan anyway,
+ * and the need to unguard batches promptly.
+ *
+ * Once we've resolved visibility for all items in a batch, we can safely
+ * unguard it by calling amunguardbatch.  This is safe with respect to
+ * concurrent VACUUM because the batch's guard (typically a buffer pin on the
+ * originating index page) blocks VACUUM from acquiring a conflicting cleanup
+ * lock on that page.  Copying the relevant visibility map data into our local
+ * cache suffices to prevent unsafe concurrent TID recycling: if any of these
+ * TIDs point to dead heap tuples, VACUUM cannot possibly return from
+ * ambulkdelete and mark the pointed-to heap pages as all-visible.  VACUUM
+ * _can_ do so once the batch is unguarded, but that's okay; we'll be working
+ * off of cached visibility info that indicates that the dead TIDs are NOT
+ * all-visible.
+ *
+ * What about the opposite case, where a page was all-visible when we cached
+ * the VM bits but tuples on it are deleted afterwards?  That is safe too: any
+ * tuple that was visible to all when we read the VM must also be visible to
+ * our MVCC snapshot, so it is correct to skip the heap fetch for those TIDs.
+ */
+static pg_noinline void
+heapam_index_batch_pos_visibility(IndexScanDesc scan, ScanDirection direction,
+								  IndexScanBatch batch, HeapBatchData *hbatch,
+								  BatchRingItemPos *pos)
+{
+	IndexScanHeapData *hscan = (IndexScanHeapData *) scan->xs_table_opaque;
+	int			posItem = pos->item;
+	int			loItem,
+				hiItem;
+	BlockNumber curvmheapblkno = InvalidBlockNumber;
+	bool		curvmheapallvis = false;
+	ItemPointer tid;
+	BlockNumber heapblkno;
+
+	Assert(hbatch == index_scan_batch_table_area(scan, batch));
+
+	/*
+	 * The batch must still be guarded whenever we're called.
+	 *
+	 * Index-only scans are always !batchImmediateUnguard, so amgetbatch
+	 * returned the batch guarded.  We only unguard it (at the end of this
+	 * function) once _every_ batch item's batchvis[] status is set, and our
+	 * callers never pass us a batch in that state.
+	 */
+	Assert(batch->isGuarded && !scan->batchImmediateUnguard);
+
+	/* Set visibility info for a range of items, in scan order */
+	if (ScanDirectionIsForward(direction))
+	{
+		int			lastSetItem = Min(batch->lastItem,
+									  posItem + hscan->xs_vm_items - 1);
+
+		for (int setItem = posItem; setItem <= lastSetItem; setItem++)
+		{
+			/* Must never overwrite any batch item's cached visibility info */
+			if (HEAP_BATCH_VIS_CACHED(hbatch, setItem))
+				continue;
+
+			tid = &batch->items[setItem].tableTid;
+			heapblkno = ItemPointerGetBlockNumber(tid);
+
+			if (heapblkno != curvmheapblkno)
+			{
+				curvmheapallvis = heapam_index_vm_all_visible(scan, hscan,
+															  heapblkno);
+				curvmheapblkno = heapblkno;
+			}
+
+			hbatch->batchvis[setItem] = curvmheapallvis;
+		}
+
+		/* We just cached visibility for items [posItem, lastSetItem] */
+		loItem = posItem;
+		hiItem = lastSetItem;
+	}
+	else
+	{
+		int			lastSetItem = Max(batch->firstItem,
+									  posItem - hscan->xs_vm_items + 1);
+
+		for (int setItem = posItem; setItem >= lastSetItem; setItem--)
+		{
+			/* Must never overwrite any batch item's cached visibility info */
+			if (HEAP_BATCH_VIS_CACHED(hbatch, setItem))
+				continue;
+
+			tid = &batch->items[setItem].tableTid;
+			heapblkno = ItemPointerGetBlockNumber(tid);
+
+			if (heapblkno != curvmheapblkno)
+			{
+				curvmheapallvis = heapam_index_vm_all_visible(scan, hscan,
+															  heapblkno);
+				curvmheapblkno = heapblkno;
+			}
+
+			hbatch->batchvis[setItem] = curvmheapallvis;
+		}
+
+		/* We just cached visibility for items [lastSetItem, posItem] */
+		loItem = lastSetItem;
+		hiItem = posItem;
+	}
+
+	/*
+	 * Extend the batch's valid range to cover the items we just cached.  The
+	 * set of cached items is always contiguous, because the scan visits items
+	 * in order and only ever extends the range from firstItem forwards or
+	 * from lastItem backwards.
+	 */
+	Assert(hbatch->firstVisSet > hbatch->lastVisSet ||	/* still contiguous? */
+		   (loItem <= hbatch->lastVisSet + 1 &&
+			hiItem >= hbatch->firstVisSet - 1));
+	hbatch->firstVisSet = Min(hbatch->firstVisSet, loItem);
+	hbatch->lastVisSet = Max(hbatch->lastVisSet, hiItem);
+
+	/*
+	 * It's safe to unguard the batch (via amunguardbatch) as soon as we've
+	 * resolved the visibility status of all of its items (unless this is a
+	 * non-MVCC scan)
+	 */
+	if (hbatch->firstVisSet <= batch->firstItem &&
+		hbatch->lastVisSet >= batch->lastItem)
+	{
+		Assert(hbatch->firstVisSet == batch->firstItem &&
+			   hbatch->lastVisSet == batch->lastItem);
+
+		if (scan->MVCCScan)
+			tableam_index_batch_unguard(scan, batch);
+	}
+
+	/*
+	 * Else check visibility for twice as many items next time.  We check all
+	 * items in one go after first detecting that xs_vm_items has crossed the
+	 * point where that'd happen for batches with as many items as the current
+	 * scanBatch, reliably locking that behavior in.
+	 */
+	else if (hscan->xs_vm_items < (batch->lastItem - batch->firstItem))
+		hscan->xs_vm_items *= 2;
+	else
+		hscan->xs_vm_items = scan->maxitemsbatch;
 }
