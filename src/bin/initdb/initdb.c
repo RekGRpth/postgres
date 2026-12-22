@@ -869,6 +869,8 @@ static const struct tsearch_config_match tsearch_config_languages[] =
 	{"basque", "Basque"},
 	{"catalan", "ca"},
 	{"catalan", "Catalan"},
+	{"czech", "cs"},
+	{"czech", "Czech"},
 	{"danish", "da"},
 	{"danish", "Danish"},
 	{"dutch", "nl"},
@@ -903,6 +905,8 @@ static const struct tsearch_config_match tsearch_config_languages[] =
 	{"nepali", "Nepali"},
 	{"norwegian", "no"},
 	{"norwegian", "Norwegian"},
+	{"persian", "fa"},
+	{"persian", "Persian"},
 	{"polish", "pl"},
 	{"polish", "Polish"},
 	{"portuguese", "pt"},
@@ -912,6 +916,8 @@ static const struct tsearch_config_match tsearch_config_languages[] =
 	{"russian", "Russian"},
 	{"serbian", "sr"},
 	{"serbian", "Serbian"},
+	{"sesotho", "st"},
+	{"sesotho", "Sesotho"},
 	{"spanish", "es"},
 	{"spanish", "Spanish"},
 	{"swedish", "sv"},
@@ -920,6 +926,8 @@ static const struct tsearch_config_match tsearch_config_languages[] =
 	{"tamil", "Tamil"},
 	{"turkish", "tr"},
 	{"turkish", "Turkish"},
+	{"ukrainian", "uk"},
+	{"ukrainian", "Ukrainian"},
 	{"yiddish", "yi"},
 	{"yiddish", "Yiddish"},
 	{NULL, NULL}				/* end marker */
@@ -2137,13 +2145,6 @@ check_ok(void)
 	}
 }
 
-/* Hack to suppress a warning about %x from some versions of gcc */
-static inline size_t
-my_strftime(char *s, size_t max, const char *fmt, const struct tm *tm)
-{
-	return strftime(s, max, fmt, tm);
-}
-
 /*
  * Determine likely date order from locale
  */
@@ -2170,7 +2171,7 @@ locale_date_order(const char *locale)
 	testtime.tm_mon = 10;		/* November, should come out as "11" */
 	testtime.tm_year = 133;		/* 2033 */
 
-	res = my_strftime(buf, sizeof(buf), "%x", &testtime);
+	res = strftime(buf, sizeof(buf), "%x", &testtime);
 
 	restore_global_locale(LC_TIME, save);
 
